@@ -1,0 +1,25 @@
+{
+  "name": "replayable-ordered-index-service",
+  "version": "1.0.0",
+  "private": true,
+  "main": "server.js",
+  "description": "Small replayable ordered index with online rebuild, catch-up verification and crash-safe switch",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "serve": "node server.js",
+    "preview": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "ordered-index",
+    "event-sourcing",
+    "atomic-switch",
+    "crash-recovery"
+  ],
+  "license": "MIT"
+}

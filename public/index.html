@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>可重放有序索引服务</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">OI</div>
+          <div>
+            <h1>可重放有序索引服务</h1>
+            <p>快照重建 · 增量重放 · LSN 校验 · 原子切换 · 崩溃恢复</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span id="server-pill" class="pill pill-muted">连接中…</span>
+          <button id="replay-button" class="btn btn-ghost" type="button">从日志重放校验</button>
+          <button id="reset-button" class="btn btn-ghost danger-text" type="button">重置演示数据</button>
+        </div>
+      </header>
+
+      <section class="status-grid" aria-label="服务状态">
+        <div class="stat-card">
+          <span class="stat-label">日志最新 LSN</span>
+          <strong id="stat-lsn">—</strong>
+          <small id="stat-events">— 条事件</small>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">当前读索引</span>
+          <strong id="stat-active-count">— 条</strong>
+          <small id="stat-active-digest">摘要 —</small>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Manifest 持久化点</span>
+          <strong id="stat-manifest-seq">—</strong>
+          <small id="stat-manifest-file">尚未生成</small>
+        </div>
+        <div class="stat-card recovery-card">
+          <span class="stat-label">本次启动恢复</span>
+          <strong id="stat-recovery-source">—</strong>
+          <small id="stat-recovery-detail">等待 /api/state</small>
+        </div>
+      </section>
+
+      <nav class="workflow" aria-label="重建流程">
+        <div class="workflow-step" data-step="write">
+          <b>1</b><span>持续写入<br /><em>新增 / 改键 / 删除</em></span>
+        </div>
+        <div class="workflow-arrow">→</div>
+        <div class="workflow-step" data-step="snapshot">
+          <b>2</b><span>快照重建<br /><em>写请求不阻塞</em></span>
+        </div>
+        <div class="workflow-arrow">→</div>
+        <div class="workflow-step" data-step="compare">
+          <b>3</b><span>对比旧 / 新索引<br /><em>查看差异与滞后 LSN</em></span>
+        </div>
+        <div class="workflow-arrow">→</div>
+        <div class="workflow-step" data-step="verify">
+          <b>4</b><span>追平并校验<br /><em>快照后事件连续</em></span>
+        </div>
+        <div class="workflow-arrow">→</div>
+        <div class="workflow-step" data-step="switch">
+          <b>5</b><span>原子切换后查询<br /><em>半成品永不对外</em></span>
+        </div>
+      </nav>
+
+      <main class="layout">
+        <aside class="side-column">
+          <section class="card write-card">
+            <div class="card-head">
+              <h2>写入记录</h2>
+              <span class="hint">重建期间按钮仍可用</span>
+            </div>
+
+            <form id="write-form" class="form-grid">
+              <label>
+                <span id="key-label">键 Key / 原键 Old Key</span>
+                <input id="record-key" name="key" type="text" autocomplete="off" placeholder="例如 user:1003" />
+              </label>
+
+              <label id="new-key-field">
+                <span>新键 New Key（仅改键时填写）</span>
+                <input id="record-new-key" type="text" autocomplete="off" placeholder="留空或与原键相同 = 只更新内容；不同 = 改键" />
+              </label>
+
+              <label>
+                <span>内容 Value</span>
+                <textarea id="record-value" rows="3" placeholder="写入这条有序索引记录的内容"></textarea>
+              </label>
+
+              <div class="button-row">
+                <button id="add-button" class="btn btn-primary" type="submit" data-action="insert">＋ 新增</button>
+                <button id="save-button" class="btn" type="button">保存改键/内容</button>
+                <button id="delete-button" class="btn btn-danger-ghost" type="button">删除</button>
+                <button id="cancel-selection" class="btn btn-ghost hidden" type="button">取消选择 / 清空表单</button>
+              </div>
+              <button id="quick-write" class="btn btn-secondary" type="button">⚡ 快速插入一条重建期写入</button>
+              <p id="write-message" class="form-message" role="status" aria-live="polite"></p>
+            </form>
+          </section>
+
+          <section class="card query-card">
+            <div class="card-head">
+              <h2>切换后查询</h2>
+              <span id="query-root" class="hint">切换后查到的记录 · 读取当前活动索引</span>
+            </div>
+            <div class="query-row">
+              <input id="search-input" type="search" placeholder="按键、ID 或内容搜索" autocomplete="off" />
+              <button id="search-button" class="btn btn-primary" type="button">查询</button>
+            </div>
+            <div class="range-row">
+              <label>From <input id="range-from" type="text" placeholder="含" /></label>
+              <label>To <input id="range-to" type="text" placeholder="含" /></label>
+              <button id="range-button" class="btn btn-ghost" type="button">范围扫描</button>
+              <button id="clear-query" class="btn btn-ghost" type="button">全部</button>
+            </div>
+            <div id="search-meta" class="search-meta"></div>
+            <div id="search-results" class="record-list" data-testid="search-results"></div>
+          </section>
+
+          <section class="card events-card">
+            <div class="card-head">
+              <h2>追加事件日志</h2>
+              <span class="hint">重放来源</span>
+            </div>
+            <ol id="event-list" class="event-list"></ol>
+          </section>
+        </aside>
+
+        <section class="main-column">
+          <section class="card rebuild-card">
+            <div class="rebuild-title-row">
+              <div>
+                <h2>在线索引重建</h2>
+                <p>新索引先在暂存目录和内存中重放；校验 LSN 与摘要后，通过原子写 Manifest 切换读根。</p>
+              </div>
+              <span id="rebuild-status" class="pill pill-muted">未开始</span>
+            </div>
+
+            <div class="rebuild-controls">
+              <button id="start-rebuild" class="btn btn-primary" type="button">① 开始重建快照</button>
+              <button id="catch-up-button" class="btn btn-secondary" type="button" disabled>② 重放增量并对比</button>
+              <button id="verify-button" class="btn btn-secondary" type="button" disabled>③ 追平并校验</button>
+              <button id="switch-button" class="btn btn-success" type="button" disabled>④ 最终校验并原子切换</button>
+            </div>
+
+            <div class="lsn-track" aria-label="LSN 进度">
+              <div><span>快照 LSN</span><strong id="lsn-snapshot">—</strong></div>
+              <div><span>新索引已应用</span><strong id="lsn-applied">—</strong></div>
+              <div><span>日志最新</span><strong id="lsn-current">—</strong></div>
+              <div><span>未追平事件</span><strong id="lsn-pending">—</strong></div>
+            </div>
+
+            <div id="verification-panel" class="verification-panel hidden" aria-live="polite"></div>
+            <div id="switch-success" class="switch-success hidden" role="status"></div>
+          </section>
+
+          <section class="diff-summary" aria-label="差异统计">
+            <div class="diff-chip chip-added"><b id="diff-added">0</b><span>新增</span></div>
+            <div class="diff-chip chip-moved"><b id="diff-moved">0</b><span>改键/移动</span></div>
+            <div class="diff-chip chip-changed"><b id="diff-changed">0</b><span>改内容</span></div>
+            <div class="diff-chip chip-removed"><b id="diff-removed">0</b><span>删除</span></div>
+            <div class="diff-chip chip-equal"><b id="diff-equal">0</b><span>相同</span></div>
+            <div id="diff-verdict" class="diff-verdict">开始重建后，这里会对比旧索引与新索引。</div>
+          </section>
+
+          <section class="compare-heading">
+            <h2>对比旧、新索引</h2>
+            <p>重建期间旧索引持续承载全部读写；新索引追平前的差异正是快照后尚未重放的新增、改键与删除。</p>
+          </section>
+
+          <section class="compare-grid" data-testid="compare-grid">
+            <article class="card index-panel index-old">
+              <div class="card-head">
+                <div>
+                  <h3 id="old-index-title">旧索引</h3>
+                  <p id="old-index-meta" class="index-meta">等待数据</p>
+                </div>
+                <span class="index-badge">READ</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>#</th><th>Key</th><th>Value</th><th>LSN</th></tr>
+                  </thead>
+                  <tbody id="old-index-body" data-testid="old-index-table"></tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card index-panel index-new">
+              <div class="card-head">
+                <div>
+                  <h3 id="new-index-title">新索引</h3>
+                  <p id="new-index-meta" class="index-meta">尚未重建</p>
+                </div>
+                <span class="index-badge staging">STAGING</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>#</th><th>Key</th><th>Value</th><th>LSN</th></tr>
+                  </thead>
+                  <tbody id="new-index-body" data-testid="new-index-table"></tbody>
+                </table>
+              </div>
+            </article>
+          </section>
+
+          <section class="card detail-diff-card">
+            <div class="card-head">
+              <h2>差异明细</h2>
+              <span class="hint">点击任一行可载入左侧写入表单</span>
+            </div>
+            <div id="diff-details" class="diff-details"></div>
+          </section>
+
+          <section class="card safety-card">
+            <h2>崩溃与重启安全</h2>
+            <div class="safety-grid">
+              <div><b>1. 事件先 fsync</b><p>新增、改键、删除写入追加日志并刷盘后才确认。</p></div>
+              <div><b>2. 新索引只进暂存区</b><p>重建中的文件和内存索引不会成为读根。</p></div>
+              <div><b>3. 切换点校验</b><p>切换前再次追平快照后的全部事件，并比较全量重放摘要。</p></div>
+              <div><b>4. Manifest 原子提交</b><p>临时文件 fsync 后 rename；重启只认摘要正确的已提交索引。</p></div>
+            </div>
+            <p id="recovery-command" class="recovery-command"></p>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden" role="alert" aria-live="assertive"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
